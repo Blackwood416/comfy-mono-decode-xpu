@@ -180,7 +180,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
     const auto tab = gptr(gtp);
     // P1a: pair table + RMSNorm(x) + rot_quant(xn)
     queue.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> xr(MAXK, cgh);
+        sycl::local_accessor<float, 1> xr(4096, cgh);
         sycl::local_accessor<float, 1> red(MSG, cgh);
         sycl::local_accessor<float, 1> nred(1056, cgh);
         cgh.parallel_for<LayerGdnP1aK>(
@@ -547,7 +547,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
 #endif
     if (ST >= 6) {
         queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xr(MAXK, cgh);
+            sycl::local_accessor<float, 1> xr(4096, cgh);
             sycl::local_accessor<float, 1> red(MSG, cgh);
             cgh.parallel_for<LayerGdnP6K>(
                 sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
@@ -571,7 +571,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
     }
     if (ST >= 8) {
         queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xr(MAXK, cgh);
+            sycl::local_accessor<float, 1> xr(4096, cgh);
             sycl::local_accessor<float, 1> red(MSG, cgh);
             sycl::local_accessor<float, 1> nred(1056, cgh);
             cgh.parallel_for<LayerGdnP8K>(
@@ -600,7 +600,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
     }
     if (ST >= 10) {
         queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xr(MAXK, cgh);
+            sycl::local_accessor<float, 1> xr(N1, cgh);
             sycl::local_accessor<float, 1> red(MSG, cgh);
             cgh.parallel_for<LayerGdnP10K>(
                 sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {

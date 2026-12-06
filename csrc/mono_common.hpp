@@ -493,41 +493,50 @@ inline void dpas_gemv_stream(sycl::nd_item<1>& it, const int8_t* xq, const Strea
     jm::joint_matrix_fill(sg, c[0], 0);
     jm::joint_matrix_fill(sg, c[1], 0);
 
-    auto load_pk = [&](int hh, int k) {
-        const int64_t c16 = hh * 8 + lane;
-        const int64_t col = int64_t(tile) * 16 + c16;
+    // Hoist A64 weight & scale base pointers and constant loop strides outside the K-loop.
+    static_assert(Split % 8 == 0, "Split must be a multiple of 8 for constant tiled scale stride");
+    const int64_t c16_0 = lane;
+    const int64_t c16_1 = 8 + lane;
+    const int64_t col0 = int64_t(tile) * 16 + c16_0;
+    const int64_t col1 = col0 + 8;
+    const int64_t pk_step = tiled ? int64_t(Split) * 256 : int64_t(Split) * 16;
+    const int64_t sc_step = tiled ? int64_t(Split >> 3) * 256 : int64_t(Split) * 2;
+    const int8_t* p0 = wq + (tiled ? ((int64_t(tile) * (K >> 5) + split) * 16 + c16_0) * 16
+                                   : col0 * (K >> 1) + int64_t(split) * 16);
+    const int8_t* p1 = wq + (tiled ? ((int64_t(tile) * (K >> 5) + split) * 16 + c16_1) * 16
+                                   : col1 * (K >> 1) + int64_t(split) * 16);
+    const fp8* s0 = ws + (tiled ? ((int64_t(tile) * (K >> 8) + (split >> 3)) * 16 + c16_0) * 16 + ((split & 7) * 2)
+                                : col0 * gpr + int64_t(split) * 2);
+    const fp8* s1 = ws + (tiled ? ((int64_t(tile) * (K >> 8) + (split >> 3)) * 16 + c16_1) * 16 + ((split & 7) * 2)
+                                : col1 * gpr + int64_t(split) * 2);
+    auto load_pk = [](const int8_t* p) {
         sycl::vec<uint32_t, 4> pk;
-        const int64_t off = tiled ? ((int64_t(tile) * (K >> 5) + (k >> 5)) * 16 + c16) * 16
-                                  : col * (K >> 1) + (k >> 1);
-        pk.load(0, gptr(reinterpret_cast<const uint32_t*>(wq + off)));
+        pk.load(0, gptr(reinterpret_cast<const uint32_t*>(p)));
         return pk;
-    };
-    auto load_sc = [&](int hh, int k) {
-        const int64_t c16 = hh * 8 + lane;
-        const int64_t col = int64_t(tile) * 16 + c16;
-        const int64_t soff = tiled ? ((int64_t(tile) * (K >> 8) + (k >> 8)) * 16 + c16) * 16 + ((k >> 4) & 15)
-                                   : col * gpr + (k >> 4);
-        return *reinterpret_cast<const uint16_t*>(ws + soff);
     };
 
     sycl::vec<uint32_t, 4> next[2];
     uint16_t next_sc[2] = {0, 0};
     int k = split * 32;
     if (k < K) {
-        next[0] = load_pk(0, k);
-        next[1] = load_pk(1, k);
-        next_sc[0] = load_sc(0, k);
-        next_sc[1] = load_sc(1, k);
+        next[0] = load_pk(p0);
+        next[1] = load_pk(p1);
+        next_sc[0] = *reinterpret_cast<const uint16_t*>(s0);
+        next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
     }
     for (; k < K; k += Split * 32) {
         const auto pk0 = next[0], pk1 = next[1];
         const uint16_t sc0 = next_sc[0], sc1 = next_sc[1];
         const int nk = k + Split * 32;
         if (nk < K) {
-            next[0] = load_pk(0, nk);
-            next[1] = load_pk(1, nk);
-            next_sc[0] = load_sc(0, nk);
-            next_sc[1] = load_sc(1, nk);
+            p0 += pk_step;
+            p1 += pk_step;
+            s0 += sc_step;
+            s1 += sc_step;
+            next[0] = load_pk(p0);
+            next[1] = load_pk(p1);
+            next_sc[0] = *reinterpret_cast<const uint16_t*>(s0);
+            next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
         }
         jm::joint_matrix_load(sg, a, gptr(xq + k), K);
         uint32_t d[2][8];
@@ -597,37 +606,46 @@ inline void dpas_gemv_pair(sycl::nd_item<1>& it, const int8_t* xq, const W4& G, 
     jm::joint_matrix_fill(sg, c[0], 0);
     jm::joint_matrix_fill(sg, c[1], 0);
 
-    auto load_pk = [&](const int8_t* wq, int k) {
+    // Hoist A64 weight & scale base pointers and constant loop strides outside the K-loop.
+    // Split = 8: k advances by 256 -> (k >> 5) advances by 8 -> tiled pk_step = 8 * 256 = 2048 B.
+    const int64_t pk_off0 = tiled ? ((t16 * (K >> 5) + split) * 16 + c16) * 16
+                                  : col * (K >> 1) + int64_t(split) * 16;
+    const int64_t sc_off0 = tiled ? ((t16 * (K >> 8)) * 16 + c16) * 16 + split * 2
+                                  : col * gpr + int64_t(split) * 2;
+    const int64_t pk_step = tiled ? 2048 : 128;
+    const int64_t sc_step = tiled ? 256 : 16;
+    const int8_t* p0 = G.q + pk_off0;
+    const int8_t* p1 = U.q + pk_off0;
+    const fp8* s0 = G.s + sc_off0;
+    const fp8* s1 = U.s + sc_off0;
+    auto load_pk = [](const int8_t* p) {
         sycl::vec<uint32_t, 4> pk;
-        const int64_t off = tiled ? ((t16 * (K >> 5) + (k >> 5)) * 16 + c16) * 16
-                                  : col * (K >> 1) + (k >> 1);
-        pk.load(0, gptr(reinterpret_cast<const uint32_t*>(wq + off)));
+        pk.load(0, gptr(reinterpret_cast<const uint32_t*>(p)));
         return pk;
-    };
-    auto load_sc = [&](const fp8* ws, int k) {
-        const int64_t soff = tiled ? ((t16 * (K >> 8) + (k >> 8)) * 16 + c16) * 16 + ((k >> 4) & 15)
-                                   : col * gpr + (k >> 4);
-        return *reinterpret_cast<const uint16_t*>(ws + soff);
     };
 
     sycl::vec<uint32_t, 4> next[2];
     uint16_t next_sc[2] = {0, 0};
     int k = split * 32;
     if (k < K) {
-        next[0] = load_pk(G.q, k);
-        next[1] = load_pk(U.q, k);
-        next_sc[0] = load_sc(G.s, k);
-        next_sc[1] = load_sc(U.s, k);
+        next[0] = load_pk(p0);
+        next[1] = load_pk(p1);
+        next_sc[0] = *reinterpret_cast<const uint16_t*>(s0);
+        next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
     }
     for (; k < K; k += 256) {
         const auto pk0 = next[0], pk1 = next[1];
         const uint16_t sc0 = next_sc[0], sc1 = next_sc[1];
         const int nk = k + 256;
         if (nk < K) {
-            next[0] = load_pk(G.q, nk);
-            next[1] = load_pk(U.q, nk);
-            next_sc[0] = load_sc(G.s, nk);
-            next_sc[1] = load_sc(U.s, nk);
+            p0 += pk_step;
+            p1 += pk_step;
+            s0 += sc_step;
+            s1 += sc_step;
+            next[0] = load_pk(p0);
+            next[1] = load_pk(p1);
+            next_sc[0] = *reinterpret_cast<const uint16_t*>(s0);
+            next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
         }
         jm::joint_matrix_load(sg, a, gptr(xq + k), K);
         uint32_t d[2][8];
@@ -737,7 +755,7 @@ inline void rot_quant_row(sycl::nd_item<1>& it, const bf16* x, const bf16* h, in
             const int64_t gb = tile / (GS / TILE_N);
             const int64_t cb = tile % (GS / TILE_N);
             const bool hi = (cb & 1) != 0;
-            constexpr int KB = 8;
+            constexpr int KB = 4;  // KB=8 spills ~96 regs/thread on DG2; KB=4 is spill-free
             jm::joint_matrix<sycl::sub_group, bf16, jm::use::a, 8, 16, jm::layout::row_major> a[KB];
             jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 8> c;
             jm::joint_matrix_fill(sg, c, 0.f);

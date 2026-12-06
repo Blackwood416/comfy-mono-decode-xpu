@@ -61,7 +61,7 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
         Scratch sc{torch::zeros({8, K1}, opts.dtype(at::kChar)), torch::zeros({8, N1}, opts.dtype(at::kChar)),
                    torch::zeros({16}, opts.dtype(at::kFloat)), torch::zeros({8, N1}, opts),
                    torch::zeros({2}, opts.dtype(at::kInt)), torch::zeros({64 * 8}, opts.dtype(at::kLong)),
-                   torch::zeros({TAB}, opts.dtype(at::kShort))};
+                   torch::zeros({TAB + 34}, opts.dtype(at::kShort))};
         found = cache.emplace(key, sc).first;
     }
     auto& q1 = found->second.q1;
@@ -98,12 +98,12 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
     const int64_t accumulator_elements = plan_streams(queue, NW, {&SG, &SD}, STREAM_SLM);
     const auto tab = gptr(gtp);
     queue.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> xr(MAXK, cgh);
+        sycl::local_accessor<float, 1> xr(K1, cgh);
         sycl::local_accessor<float, 1> red(MSG, cgh);
         cgh.parallel_for<MlpPhase1RotK>(
             sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
                 const uint32_t wg = it.get_group(0);
-                build_pair_table_global(it, gtp, G.cb, wg, uint32_t(R));
+                build_pair_table_global_cached(it, gtp, G.cb, wg, uint32_t(R));
                 rot_quant_row(it, xp + int64_t(wg) * K1, hp, q1p + int64_t(wg) * K1, sp + wg, K1,
                               lptr(xr.template get_multi_ptr<sycl::access::decorated::no>().get()), red);
             });
@@ -113,6 +113,7 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
             sycl::local_accessor<int32_t, 1> partials(1024, cgh);
             cgh.parallel_for<MlpPhase2GateUpK>(
                 sycl::nd_range<1>((N1 / 8) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
+                    commit_pair_table_tag(it, gtp, G.cb);
                     auto p = lptr(partials.template get_multi_ptr<sycl::access::decorated::no>().get());
                     auto emit = [&](int r, int64_t n, int32_t sg_sum, int32_t su_sum) {
                         float fg = static_cast<float>(sg_sum);
@@ -132,7 +133,7 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
     }
     if (ST >= 3) {
         queue.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> xr(MAXK, cgh);
+            sycl::local_accessor<float, 1> xr(N1, cgh);
             sycl::local_accessor<float, 1> red(MSG, cgh);
             cgh.parallel_for<MlpPhase3RotK>(
                 sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
