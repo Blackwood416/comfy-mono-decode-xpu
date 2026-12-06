@@ -47,10 +47,14 @@ def in_device_loop():
     return getattr(_tls, "device_loop", False)
 
 
-# Upstream code the device loop reimplements (ComfyUI 0.45): _generate_mtp, the KV classes whose host
+# Upstream code the device loop reimplements (ComfyUI 0.45-0.47.0): _generate_mtp, the KV classes whose host
 # state it keeps on the device, the verify tree and MTP_MODES. Different source (another ComfyUI
 # version, or another node's wrapper of _generate_mtp) runs upstream's loop.
 _UPSTREAM = "c980db6478a362ec"
+_UPSTREAM_COMPAT = frozenset({
+    _UPSTREAM,             # ComfyUI v0.45.0 - v0.46.x
+    "ff0eb1cc7f4ed453",    # ComfyUI v0.47.0 (+report_generated_tokens(ids) only)
+})
 
 
 def _fingerprint(llama, q35, original):
@@ -150,7 +154,7 @@ def install():
         fingerprint = _fingerprint(llama, q35, original)
     except (OSError, TypeError):
         fingerprint = None
-    if fingerprint != _UPSTREAM:
+    if fingerprint not in _UPSTREAM_COMPAT:
         _fallback("upstream_changed")
         return False
     _install_device_kv(llama, q35)
@@ -444,16 +448,21 @@ def _device_generate(self, _C, llama, q35, embeds, max_length, stop_tokens, mtp,
         if stop is not None:
             del commit[stop + 1:]
         ids.extend(commit)
+        if report_tokens is not None:
+            report_tokens(ids)
         update_progress(len(commit))
         last[0] = rec
         with _lock:
             _stats["steps"] += 1
 
+    report_tokens = getattr(q35, "report_generated_tokens", None)
     with _lock:
         _stats["generates"] += 1
     _tls.async_loop = mode == "async"
     _tls.device_loop = True
     try:
+        if report_tokens is not None:
+            report_tokens(ids)
         s = 0
         pending = None
         while True:
