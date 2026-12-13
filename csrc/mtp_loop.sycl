@@ -60,8 +60,11 @@ void mtp_prep_verify(torch::Tensor st, torch::Tensor apos, torch::Tensor aseq, t
     check_i64(vpos, "verify positions");
     check_i64(tree_pos, "tree positions");
     TORCH_CHECK(aseq.is_xpu() && aseq.scalar_type() == at::kInt, "attention seqlen int32");
-    TORCH_CHECK(ctl.scalar_type() == at::kInt && ctl.numel() == 2 + 3 * SLOTS && tree_ctl.scalar_type() == at::kInt
-                && tree_ctl.numel() == 2 * SLOTS && tree_ctl.is_xpu(), "ctl / tree program");
+    const int64_t ctl_n = ctl.numel();
+    const int bslot = int((ctl_n - 2) / 3);
+    TORCH_CHECK(ctl.scalar_type() == at::kInt && (bslot == 8 || bslot == 16) && ctl_n == 2 + 3 * bslot
+                && tree_ctl.scalar_type() == at::kInt && tree_ctl.numel() == 2 * bslot && tree_ctl.is_xpu(),
+                "ctl / tree program");
     const int rows = int(vpos.numel()), np = int(apos.numel());
     TORCH_CHECK(tree_pos.numel() == rows && rows <= SLOTS && np <= 64, "rows");
     const int64_t* sp = st.data_ptr<int64_t>();
@@ -79,7 +82,7 @@ void mtp_prep_verify(torch::Tensor st, torch::Tensor apos, torch::Tensor aseq, t
         if (t == 0) aq[0] = int(pos);
         if (t < rows) vp[t] = tp[t] + pos + rope_offset;  // tree.positions + pos + rope_offset
         if (t == 0) cp[1] = int(parity);  // LinearKV.prepare: this step's side buffers
-        if (t < 2 * SLOTS) cp[2 + SLOTS + t] = tc[t];  // parent[], prog[] of this step's tree
+        if (t < 2 * bslot) cp[2 + bslot + t] = tc[t];  // parent[], prog[] of this step's tree
     });
 }
 
@@ -99,7 +102,9 @@ void mtp_accept(torch::Tensor st, torch::Tensor toks, torch::Tensor vtok, torch:
                 "auto candidates int64 [7, 7]");
     TORCH_CHECK(x.is_contiguous() && h_buf.is_contiguous() && x.scalar_type() == at::kBFloat16
                 && h_buf.scalar_type() == at::kBFloat16 && x.numel() >= rows * h_buf.numel(), "hidden rows bf16");
-    TORCH_CHECK(ctl.scalar_type() == at::kInt && ctl.numel() == 2 + 3 * SLOTS, "ctl");
+    const int64_t ctl_n = ctl.numel();
+    const int bslot = int((ctl_n - 2) / 3);
+    TORCH_CHECK(ctl.scalar_type() == at::kInt && (bslot == 8 || bslot == 16) && ctl_n == 2 + 3 * bslot, "ctl");
     TORCH_CHECK(kv_ptrs.scalar_type() == at::kLong && kv_ptrs.is_contiguous(), "kv pointer table");
     TORCH_CHECK(result.numel() >= 32, "result slot");
     const int64_t H = h_buf.numel(), slot = kv_heads * head_dim, nkv = kv_ptrs.numel();
@@ -163,7 +168,7 @@ void mtp_accept(torch::Tensor st, torch::Tensor toks, torch::Tensor vtok, torch:
                 sp[0] = pos + len;
                 sp[1] = sp[1] + kept;
                 cp[0] = len;
-                for (int i = 0; i < SLOTS; ++i) cp[2 + i] = i < len ? path[i] : i;
+                for (int i = 0; i < bslot; ++i) cp[2 + i] = i < len ? path[i] : i;
                 np[0] = tk[row];
                 for (int i = 0; i < SLOTS; ++i) sh[i] = i < len ? path[i] : i;
                 sh[SLOTS] = len;

@@ -28,8 +28,8 @@ def test_upstream_fingerprint_matches_supported_versions():
         import comfyui_version
     except ImportError:
         pytest.skip("not a ComfyUI checkout")
-    if comfyui_version.__version__ not in ("0.45.0", "0.47.0"):
-        pytest.skip("the device loop is validated against ComfyUI 0.45.0 / 0.47.0; other versions run upstream's loop")
+    if comfyui_version.__version__ not in ("0.45.0", "0.47.0", "0.48.0"):
+        pytest.skip("the device loop is validated against ComfyUI 0.45.0 / 0.47.0 / 0.48.0; other versions run upstream's loop")
     original = getattr(q35.Qwen35._generate_mtp, "__wrapped__", q35.Qwen35._generate_mtp)
     while getattr(original, "__wrapped__", None) is not None:  # under the plugin: the innermost (upstream)
         original = original.__wrapped__

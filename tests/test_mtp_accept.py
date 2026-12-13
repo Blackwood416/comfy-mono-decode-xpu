@@ -102,7 +102,8 @@ def test_mtp_accept_matches_host_logic(C, spec_index):
             assert torch.equal(ref.view(torch.int16), k_after.view(torch.int16))
 
 
-def test_mtp_prep_matches_host_prepare(C):
+@pytest.mark.parametrize("bslot", [8, 16])
+def test_mtp_prep_matches_host_prepare(C, bslot):
     dev = "xpu"
     st = torch.tensor([37, 11, 0, 0], dtype=torch.long, device=dev)
     ftab = torch.randn(1, 1, 64, 32, 2, 2, device=dev)
@@ -113,9 +114,9 @@ def test_mtp_prep_matches_host_prepare(C):
     apos, aseq = torch.empty(SLOTS, dtype=torch.long, device=dev), torch.empty(1, dtype=torch.int32, device=dev)
     vpos = torch.empty(1, 8, dtype=torch.long, device=dev)
     tpos = torch.tensor([0, 1, 2, 3, 4, 1, 2, 1], dtype=torch.long, device=dev)
-    ctl = torch.zeros(2 + 3 * SLOTS, dtype=torch.int32, device=dev)
-    tctl = torch.arange(100, 116, dtype=torch.int32, device=dev)
+    ctl = torch.zeros(2 + 3 * bslot, dtype=torch.int32, device=dev)
+    tctl = torch.arange(100, 100 + 2 * bslot, dtype=torch.int32, device=dev)
     C.mtp_prep_verify(st, apos, aseq, vpos, tpos, ctl, tctl, 1, 5)
     assert apos.tolist() == list(range(37, 45)) and aseq.item() == 37
     assert vpos.view(-1).tolist() == [37 + 5 + d for d in tpos.tolist()]
-    assert ctl.tolist()[1] == 1 and ctl.tolist()[10:] == list(range(100, 116))
+    assert ctl.tolist()[1] == 1 and ctl.tolist()[2 + bslot:] == list(range(100, 100 + 2 * bslot))

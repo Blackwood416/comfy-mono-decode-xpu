@@ -35,8 +35,9 @@
 namespace mono_decode_xpu {
 namespace {
 using namespace mono;
-constexpr int SLOT = 8, DH = 128, RG = 4, RPG = DH / RG, CW = 3;  // CW: conv state width (kernel size - 1)
+constexpr int SLOT = 8, MAX_BSLOT = 16, DH = 128, RG = 4, RPG = DH / RG, CW = 3;  // CW: conv state width (kernel size - 1)
 constexpr int NCTL = 2 + 3 * SLOT;  // ctl: pending, parity, accepted slots, tree parents, verify instructions
+constexpr int MAX_NCTL = 2 + 3 * MAX_BSLOT;
 constexpr int MISC_SLM = 128;
 static_assert(SLOT == 8, "the conv output store packs 8 BF16 values");
 constexpr int64_t PF_P1 = 192 << 10, PF_O = 320 << 10, PF_G = 320 << 10, PF_D = 192 << 10;
@@ -121,7 +122,11 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
     TORCH_CHECK(conv_w.numel() == int64_t(C) * (W + 1) && conv_w.scalar_type() == at::kBFloat16 && conv_w.is_contiguous(), "conv weight");
     TORCH_CHECK(wa.scalar_type() == at::kBFloat16 && wa.is_contiguous() && wa.size(0) == HV && wa.size(1) == 4096 && wb.sizes() == wa.sizes(), "w_a/w_b");
     TORCH_CHECK(HV == 32 && HK > 0 && HV % HK == 0, "32 value heads");
-    TORCH_CHECK(ctl.scalar_type() == at::kInt && ctl.numel() == 2 + 3 * SLOT, "ctl");
+    const int BSLOT = static_cast<int>(proj_buf.size(2));
+    const int NCTL_RT = 2 + 3 * BSLOT;
+    TORCH_CHECK(BSLOT == 8 || BSLOT == 16, "side buf slot_max 8 or 16");
+    TORCH_CHECK(qkv_buf.dim() == 4 && qkv_buf.size(3) == BSLOT && gates_buf.size(2) == BSLOT && sums_buf.size(2) == BSLOT, "side buf slot_max");
+    TORCH_CHECK(ctl.scalar_type() == at::kInt && ctl.numel() == NCTL_RT, "ctl");
     auto& S = gscratch(x);
     auto& queue = c10::xpu::getCurrentXPUStream().queue();
     const uint32_t NW = resident_wgs(queue, nwg);
@@ -233,19 +238,19 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
     });
     // P3: deferred conv
     queue.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<int, 1> cts(NCTL, cgh);
+        sycl::local_accessor<int, 1> cts(MAX_NCTL, cgh);
         cgh.parallel_for<LayerGdnP3K>(
             sycl::nd_range<1>(NW * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
                 auto sg = it.get_sub_group();
                 const int t = it.get_local_id(0), lane = sg.get_local_id()[0];
                 const uint32_t wg = it.get_group(0);
                 const int gid = int(wg) * MWG + t;
-                if (t < NCTL) cts[t] = control[t];
+                if (t < NCTL_RT) cts[t] = control[t];
                 sycl::group_barrier(it.get_group());
                 const int p = cts[1], pending = cts[0];
                 const bool ctl_ok = p >= 0 && p <= 1 && pending >= 0 && pending <= SLOT;
                 if (!ctl_ok) return;
-                const int64_t all = int64_t(NW) * MWG, current = int64_t(p) * SLOT * C, previous = int64_t(1 - p) * SLOT * C;
+                const int64_t all = int64_t(NW) * MWG, current = int64_t(p) * BSLOT * C, previous = int64_t(1 - p) * BSLOT * C;
                 for (int64_t i = gid; i < int64_t(C) * SLOT; i += all)
                     pb[current + i] = i < int64_t(R) * C ? projp[i] : T(0.f);
                 static_assert(sizeof(T) == 2 && SG_SZ % (SLOT / 2) == 0 && MWG % SG_SZ == 0, "P3 sub-group layout");
@@ -279,7 +284,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                             anc[0] = ts; missing[0] = 0;
 #pragma unroll
                             for (int d = 1; d <= CW; ++d) {
-                                anc[d] = anc[d - 1] >= 0 ? cts[2 + SLOT + anc[d - 1]] : -1;
+                                anc[d] = anc[d - 1] >= 0 ? cts[2 + BSLOT + anc[d - 1]] : -1;
                                 missing[d] = missing[d - 1] + (anc[d] < 0);
                             }
                             T v[CW + 1];
@@ -294,7 +299,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                         }
                         packed |= uint32_t(sycl::bit_cast<uint16_t>(out)) << (16 * h);
                     }
-                    if (valid) *reinterpret_cast<uint32_t*>(qb + (int64_t(p) * C + c) * SLOT + 2 * tp) = packed;
+                    if (valid) *reinterpret_cast<uint32_t*>(qb + (int64_t(p) * C + c) * BSLOT + 2 * tp) = packed;
                     if (valid && tp == 0)
 #pragma unroll
                         for (int r = 0; r < CW; ++r) history[r] = hist[r];
@@ -307,13 +312,13 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
         sycl::local_accessor<float, 1> slm_acc(8 * SLOT * DH, cgh);
         sycl::local_accessor<float, 1> mbuf(2 * RG * DH, cgh), rbuf(2 * RG * DH, cgh);
         sycl::local_accessor<float, 1> misc(MISC_SLM, cgh);
-        sycl::local_accessor<int, 1> cts(NCTL, cgh);
+        sycl::local_accessor<int, 1> cts(MAX_NCTL, cgh);
         cgh.parallel_for<LayerGdnP5K>(
             sycl::nd_range<1>(HV * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
                 auto sg = it.get_sub_group();
                 const int t = it.get_local_id(0), lane = sg.get_local_id()[0], sgi = sg.get_group_id()[0];
                 const int head = int(it.get_group(0));
-                if (t < NCTL) cts[t] = control[t];
+                if (t < NCTL_RT) cts[t] = control[t];
                 sycl::group_barrier(it.get_group());
                 const int p = cts[1], pending = cts[0];
                 if (!(p >= 0 && p <= 1 && pending >= 0 && pending <= SLOT)) return;
@@ -334,27 +339,27 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                 while (E0 < pending && cts[2 + E0] >= 0 && cts[2 + E0] < SLOT) ++E0;
                 const bool replayed = E0 == pending;
                 if (replayed)
-                    while (E1 < R && (cts[2 + 2 * SLOT + E1] & 15) < R && cts[2 + 2 * SLOT + E1] >= 0) ++E1;
+                    while (E1 < R && (cts[2 + 2 * BSLOT + E1] & 15) < R && cts[2 + 2 * BSLOT + E1] >= 0) ++E1;
                 const int E = E0 + E1;
-                auto slot_of = [&](int e) { return e < E0 ? cts[2 + e] : (cts[2 + 2 * SLOT + e - E0] & 15); };
+                auto slot_of = [&](int e) { return e < E0 ? cts[2 + e] : (cts[2 + 2 * BSLOT + e - E0] & 15); };
                 {
 #pragma clang fp reassociate(off) contract(off)
                 if (t < E0) {
-                    const int64_t gate = (int64_t(1 - p) * SLOT + slot_of(t)) * HV + head;
+                    const int64_t gate = (int64_t(1 - p) * BSLOT + slot_of(t)) * HV + head;
                     misc[t * 2] = gatesp[gate * 2];
                     misc[t * 2 + 1] = gatesp[gate * 2 + 1];
                 }
                 for (int i = t; i < E0 * DH; i += MWG) {
                     const int e = i / DH, d = i % DH, ts = slot_of(e);
-                    const int64_t qbbase = int64_t(1 - p) * C * SLOT, ss = (int64_t(1 - p) * SLOT + ts) * HK + kh;
+                    const int64_t qbbase = int64_t(1 - p) * C * BSLOT, ss = (int64_t(1 - p) * BSLOT + ts) * HK + kh;
                     const float ki = 1.f / sycl::fmax(sycl::sqrt(sumsp[ss * 2 + 1]), 1e-12f);
-                    kvec[i] = float(qb[qbbase + (KD + kh * DH + d) * SLOT + ts]) * ki;
-                    vvec[i] = float(qb[qbbase + (2 * KD + head * DH + d) * SLOT + ts]);
+                    kvec[i] = float(qb[qbbase + (KD + kh * DH + d) * BSLOT + ts]) * ki;
+                    vvec[i] = float(qb[qbbase + (2 * KD + head * DH + d) * BSLOT + ts]);
                 }
                 }
                 if (t >= MWG / 2 && t < MWG / 2 + SLOT) {
                     const int ts = t - MWG / 2;
-                    const int64_t dst = (int64_t(p) * SLOT + ts) * HV + head;
+                    const int64_t dst = (int64_t(p) * BSLOT + ts) * HV + head;
                     float decay = 0, beta = 0;
                     if (ts < R) {
                         const int el = ts * 8 + head % 8;
@@ -383,7 +388,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                 {
                     for (int i = t; i < 2 * SLOT * DH; i += MWG) {
                         const int which = i / (SLOT * DH), ts = (i / DH) % SLOT, d = i % DH;
-                        const int64_t src = int64_t(p) * C * SLOT + (int64_t(which) * KD + kh * DH + d) * SLOT + ts;
+                        const int64_t src = int64_t(p) * C * BSLOT + (int64_t(which) * KD + kh * DH + d) * BSLOT + ts;
                         vals[i] = ts < R ? float(qb[src]) : 0.f;
                     }
                     sycl::group_barrier(it.get_group());
@@ -400,7 +405,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                                 acc2 = sycl::fma(v[2], v[2], acc2);
                                 acc2 = sycl::fma(v[3], v[3], acc2);
                             }
-                        sumsp[((int64_t(p) * SLOT + ts) * HK + kh) * 2 + which] = acc2;
+                        sumsp[((int64_t(p) * BSLOT + ts) * HK + kh) * 2 + which] = acc2;
                         misc[48 + ts * 2 + which] = acc2;
                     }
                     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::work_group);
@@ -419,7 +424,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                     const float ki = 1.f / sycl::fmax(sycl::sqrt(misc[48 + ts * 2 + 1]), 1e-12f);
                     kvec[i] = vals[(SLOT + ts) * DH + d] * ki;
                     qvec[(e - E0) * DH + d] = (vals[ts * DH + d] * sc) * qi;
-                    vvec[i] = float(qb[int64_t(p) * C * SLOT + (2 * KD + head * DH + d) * SLOT + ts]);
+                    vvec[i] = float(qb[int64_t(p) * C * BSLOT + (2 * KD + head * DH + d) * BSLOT + ts]);
                 }
                 sycl::group_barrier(it.get_group());
                 auto finish = [&](int e) {
@@ -431,7 +436,7 @@ torch::Tensor layer_gdn(torch::Tensor x, torch::Tensor norm_in, double eps_in, t
                 auto inputs = [&](int e) {
                     In in{};
                     const bool verify = e >= E0;
-                    in.commit = !verify || (cts[2 + 2 * SLOT + e - E0] & 32);
+                    in.commit = !verify || (cts[2 + 2 * BSLOT + e - E0] & 32);
                     in.decay = misc[e * 2];
                     in.beta = misc[e * 2 + 1];
                     if (act) {

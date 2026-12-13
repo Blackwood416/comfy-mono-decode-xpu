@@ -47,13 +47,14 @@ def in_device_loop():
     return getattr(_tls, "device_loop", False)
 
 
-# Upstream code the device loop reimplements (ComfyUI 0.45-0.47.0): _generate_mtp, the KV classes whose host
+# Upstream code the device loop reimplements (ComfyUI 0.45-0.48.0): _generate_mtp, the KV classes whose host
 # state it keeps on the device, the verify tree and MTP_MODES. Different source (another ComfyUI
 # version, or another node's wrapper of _generate_mtp) runs upstream's loop.
 _UPSTREAM = "c980db6478a362ec"
 _UPSTREAM_COMPAT = frozenset({
     _UPSTREAM,             # ComfyUI v0.45.0 - v0.46.x
     "ff0eb1cc7f4ed453",    # ComfyUI v0.47.0 (+report_generated_tokens(ids) only)
+    "d00e502c6432b586",    # ComfyUI v0.48.0 (+model_state/KVCacheModel; device loop runs for fresh ephemeral generates)
 })
 
 
@@ -160,10 +161,19 @@ def install():
     _install_device_kv(llama, q35)
 
     def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
-                      repetition_penalty=1.0, presence_penalty=0.0):
-        call = lambda: original(self, embeds, max_length, stop_tokens, mtp, sampling, position_ids,
-                                repetition_penalty, presence_penalty)
+                      repetition_penalty=1.0, presence_penalty=0.0, model_state=None):
+        if model_state is not None:
+            call = lambda: original(self, embeds, max_length, stop_tokens, mtp, sampling, position_ids,
+                                    repetition_penalty, presence_penalty, model_state=model_state)
+        else:
+            call = lambda: original(self, embeds, max_length, stop_tokens, mtp, sampling, position_ids,
+                                    repetition_penalty, presence_penalty)
         device = getattr(embeds, "device", None)
+        if model_state is not None:
+            import comfy.model_management
+            ephemeral = getattr(comfy.model_management, "EPHEMERAL_MODELS", ())
+            if getattr(model_state, "metadata", None) or not any(s is model_state for s in ephemeral):
+                return call()
         if (guard.off("device_mtp") or device is None or device.type != "xpu" or getattr(self, "mtp", None) is None
                 or not tiles.session_active() or llama.penalty_active(repetition_penalty, presence_penalty)
                 or (embeds.dim() == 3 and embeds.shape[0] != 1) or not mtp):
@@ -209,8 +219,37 @@ def _device_generate(self, _C, llama, q35, embeds, max_length, stop_tokens, mtp,
         embeds = embeds.unsqueeze(0)
     # upstream's capacity plus one more verify step: the asynchronous loop may queue one step past the end
     cap = embeds.shape[1] + max_length + 7 + SPEC_ROWS
-    pkv = self.init_kv_cache(embeds.shape[0], cap, device, dt)
-    mtp_kv = self.mtp.layers[0].self_attn.init_kv_cache(embeds.shape[0], cap, device, dt, {})
+    import comfy_kitchen
+    slot_max = int(getattr(comfy_kitchen, "gated_delta_slot_max", SPEC_ROWS))
+    if hasattr(llama, "KVCacheModel"):
+        # ComfyUI >=0.48: init_kv_cache() returns a meta KVCacheModel for persistent DynamicVRAM chats.
+        # For fresh ephemeral generates, allocate device-resident caches directly so device pointers stay
+        # stable for mtp_accept and kv.cast(device) is a no-op.
+        batch = embeds.shape[0]
+        pkv = []
+        shared = {}
+        tracker = q35.LinearKV.deferred_tracker(device)
+        for i, layer in enumerate(self.model.layers):
+            if cfg.layer_types[i] == "linear_attention":
+                rec = torch.zeros(
+                    [batch, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim],
+                    device=device, dtype=torch.float32,
+                )
+                conv_dim = (cfg.linear_num_key_heads * cfg.linear_key_head_dim * 2
+                            + cfg.linear_num_value_heads * cfg.linear_value_head_dim)
+                conv = torch.zeros([batch, conv_dim, cfg.conv_kernel_size - 1], device=device, dtype=dt)
+                kv = q35.LinearKV(conv, rec, 0, None, None)
+                kv.qkv_buf, kv.proj_buf, kv.gates_buf, kv.sumsq_buf = comfy_kitchen.gated_delta_deferred_buffers(
+                    batch, conv_dim, cfg.linear_num_value_heads, cfg.linear_num_key_heads, dt, device,
+                )
+                kv.ctl, kv.ctl_tracker = tracker["ctl"], tracker
+                pkv.append(kv)
+            else:
+                pkv.append(layer.self_attn.init_kv_cache(batch, cap, device, dt, shared))
+        mtp_kv = self.mtp.layers[0].self_attn.init_kv_cache(batch, cap, device, dt, {})
+    else:
+        pkv = self.init_kv_cache(embeds.shape[0], cap, device, dt)
+        mtp_kv = self.mtp.layers[0].self_attn.init_kv_cache(embeds.shape[0], cap, device, dt, {})
     attn = [kv for kv in pkv if not isinstance(kv, q35.LinearKV)]
     lin = [kv for kv in pkv if isinstance(kv, q35.LinearKV)]
     if (dt != torch.bfloat16 or not attn or not lin
@@ -218,7 +257,7 @@ def _device_generate(self, _C, llama, q35, embeds, max_length, stop_tokens, mtp,
                        and kv.value.is_contiguous() and kv.position is attn[0].position and kv.seqlen is attn[0].seqlen
                        for kv in attn)
             or not all(kv.ctl is lin[0].ctl for kv in lin) or type(mtp_kv) is not llama.FixedKVCache
-            or lin[0].ctl.numel() != 2 + 3 * SPEC_ROWS):
+            or lin[0].ctl.numel() != 2 + 3 * slot_max):
         return _fallback("caches")
     head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
 
@@ -292,7 +331,7 @@ def _device_generate(self, _C, llama, q35, embeds, max_length, stop_tokens, mtp,
         kv._mono_device = True
     ctl = lin[0].ctl
     parity = lin[0].ctl_tracker["parity"]
-    ctl_init = torch.tensor([0, parity] + list(range(SPEC_ROWS)) + [0] * (2 * SPEC_ROWS), dtype=torch.int32)
+    ctl_init = torch.tensor([0, parity] + list(range(slot_max)) + [0] * (2 * slot_max), dtype=torch.int32)
     ctl.copy_(ctl_init.to(device))  # first decode step: nothing to replay (upstream: uncommitted 0 after prefill)
     apos, aseq = attn[0].position, attn[0].seqlen
     verify_pos = torch.zeros((1, tree.rows), dtype=torch.long, device=device)
