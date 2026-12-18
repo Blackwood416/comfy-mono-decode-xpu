@@ -100,20 +100,19 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
     queue.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<float, 1> xr(K1, cgh);
         sycl::local_accessor<float, 1> red(MSG, cgh);
-        cgh.parallel_for<MlpPhase1RotK>(
-            sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
-                const uint32_t wg = it.get_group(0);
-                build_pair_table_global_cached(it, gtp, G.cb, wg, uint32_t(R));
-                rot_quant_row(it, xp + int64_t(wg) * K1, hp, q1p + int64_t(wg) * K1, sp + wg, K1,
-                              lptr(xr.template get_multi_ptr<sycl::access::decorated::no>().get()), red);
-            });
-    });
+            cgh.parallel_for<MlpPhase1RotK>(
+                sycl::nd_range<1>(R * MWG, MWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
+                    const uint32_t wg = it.get_group(0);
+                    rot_quant_row(it, xp + int64_t(wg) * K1, hp, q1p + int64_t(wg) * K1, sp + wg, K1,
+                                  lptr(xr.template get_multi_ptr<sycl::access::decorated::no>().get()), red);
+                });
+        });
+    (void)VARIANT;
     if (ST >= 2) {
         queue.submit([&](sycl::handler& cgh) {
             sycl::local_accessor<int32_t, 1> partials(1024, cgh);
             cgh.parallel_for<MlpPhase2GateUpK>(
                 sycl::nd_range<1>((N1 / 8) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SZ)]] {
-                    commit_pair_table_tag(it, gtp, G.cb);
                     auto p = lptr(partials.template get_multi_ptr<sycl::access::decorated::no>().get());
                     auto emit = [&](int r, int64_t n, int32_t sg_sum, int32_t su_sum) {
                         float fg = static_cast<float>(sg_sum);
@@ -126,8 +125,7 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
                         const float act = static_cast<float>(lut[sycl::bit_cast<uint16_t>(g)]);
                         hb[r * N1 + n] = static_cast<bf16>(act * static_cast<float>(static_cast<bf16>(fu)));
                     };
-                    if (VARIANT == 1) dpas_gemv_pair<1>(it, q1p, G, U, tiled, tab, p, R, emit);
-                    else dpas_gemv_pair<0>(it, q1p, G, U, tiled, tab, p, R, emit);
+                    dpas_gemv_pair(it, q1p, G, U, tiled, tab, p, R, emit);
                 });
         });
     }
@@ -155,8 +153,7 @@ torch::Tensor mono_mlp(torch::Tensor xn, torch::Tensor hadamard, torch::Tensor s
                         f = f * D.sc[n];
                         op[r * N2 + n] = static_cast<bf16>(f);
                     };
-                    if (VARIANT == 1) dpas_gemv_stream<1>(it, q2p, SD, tab, p, R, emit);
-                    else dpas_gemv_stream<0>(it, q2p, SD, tab, p, R, emit);
+                    dpas_gemv_stream(it, q2p, SD, tab, p, R, emit);
                 });
         });
     }

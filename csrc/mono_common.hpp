@@ -110,6 +110,37 @@ inline uint32_t pair_code(float c, float scale) {
     return uint32_t(q & 0xFF);
 }
 
+inline int8_t pair_code_i8(float c, float scale) {
+    const float r = sycl::rint(c * scale);
+    const int32_t q = sycl::isnan(r) ? 0 : static_cast<int32_t>(sycl::clamp(r, -127.f, 127.f));
+    return static_cast<int8_t>(q);
+}
+
+// Fast finite-input pair_code (caller ensures scale=0 for fp8==127 and finite codebook values).
+inline uint32_t pair_code_fast(float c, float scale) {
+    const float r = sycl::rint(c * scale);
+    const int32_t q = static_cast<int32_t>(sycl::clamp(r, -127.f, 127.f));
+    return uint32_t(q & 0xFF);
+}
+
+// Non-negative FP8 E4M3FN byte (0..127) -> float32 (exact match to c10::Float8_e4m3fn).
+inline float fp8_u7_to_f32(uint32_t u) {
+    const uint32_t u7 = u & 0x7Fu;
+    const float norm = sycl::bit_cast<float>((u7 + 960u) << 20);
+    const float sub = static_cast<float>(u7) * (1.0f / 512.0f);
+    const float v = (u7 < 8u) ? sub : norm;
+    return (u7 == 127u) ? sycl::bit_cast<float>(0x7FC00000u) : v;
+}
+
+// Same as fp8_u7_to_f32, mapping FP8 NaN (127) -> 0.0f so finite codebooks yield 0 without per-nibble isnan().
+inline float fp8_u7_to_f32_nan0(uint32_t u) {
+    const uint32_t u7 = u & 0x7Fu;
+    const float norm = sycl::bit_cast<float>((u7 + 960u) << 20);
+    const float sub = static_cast<float>(u7) * (1.0f / 512.0f);
+    const float v = (u7 < 8u) ? sub : norm;
+    return (u7 == 127u) ? 0.0f : v;
+}
+
 // The pair table depends only on the codebook. A kernel fills a global copy (TAB uint16) at its start,
 // spread over all its work-groups (one entry per thread), and after the next grid sync every
 // work-group loads it into SLM with 16 B moves from L2: about 0.3 us instead of computing all 32768
@@ -467,12 +498,69 @@ inline void stream_gemv(sycl::nd_item<1>& it, const int8_t* xq, const Stream& st
 // DG2 high-bandwidth Split-8/16 MultiN-2 DPAS GEMV helpers (no register spill, no lacc atomics).
 // Launch geometry: nd_range<1>(tiles * Split * 8, Split * 8) with reqd_sub_group_size(8), SLM partials(Split * 128).
 // Each work-group computes 16 output columns (2 x 8-col DPAS tiles) for up to 8 rows, sharing
-// one joint_matrix A load across both 8-col tiles and interleaving tab[] gathers before MADs.
+// one joint_matrix A load across both 8-col tiles and decoding W4 nibbles via an in-SLM cb_pair[256] LUT
+// overlaid onto partials[0..511] during the K-loop (zero extra SLM, zero global pair-table gathers).
+template <int VAR, typename SG, typename JM_A, typename JM_B, typename JM_C>
+inline void dpas_decode_and_mad(SG& sg, JM_A& a, JM_B (&b)[2], JM_C (&c)[2],
+                                const sycl::vec<uint32_t, 4>& pk0, uint16_t sc0,
+                                const sycl::vec<uint32_t, 4>& pk1, uint16_t sc1,
+                                sycl::multi_ptr<const sycl::float2, sycl::access::address_space::local_space,
+                                                sycl::access::decorated::no> cb_pair) {
+    if constexpr (VAR == 1) {
+        uint32_t d[2][8];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            const auto& pk = hh == 0 ? pk0 : pk1;
+            const uint16_t sc16 = hh == 0 ? sc0 : sc1;
+            const uint32_t ba = (uint32_t(sc16) & 0xFFu) << 8;
+            const uint32_t bb = uint32_t(sc16) & 0xFF00u;
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) { d[hh][2 * wi] = pk[wi] ^ ba; d[hh][2 * wi + 1] = pk[wi] ^ bb; }
+        }
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            auto wd = sycl::ext::oneapi::detail::get_wi_data(sg, b[hh]);
+#pragma unroll
+            for (int i = 0; i < 32; ++i)
+                wd[i] = static_cast<int8_t>((d[hh][i >> 2] >> (8 * (i & 3))) & 0xFF);
+            jm::joint_matrix_mad(sg, c[hh], a, b[hh], c[hh]);
+        }
+    } else {
+        auto wd = sycl::ext::oneapi::detail::get_wi_data(sg, b[0]);
+        auto run_tile = [&](JM_C& c_tile, const sycl::vec<uint32_t, 4>& pk, uint16_t sc16) {
+            const float s_lo = fp8_u7_to_f32_nan0(uint32_t(sc16) & 0xFFu);
+            const float s_hi = fp8_u7_to_f32_nan0(uint32_t(sc16) >> 8);
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                const uint32_t word = pk[wi];
+                const float sc = wi < 2 ? s_lo : s_hi;
+                const auto p0 = cb_pair[word & 0xFFu];
+                const auto p1 = cb_pair[(word >> 8) & 0xFFu];
+                const auto p2 = cb_pair[(word >> 16) & 0xFFu];
+                const auto p3 = cb_pair[word >> 24];
+                const uint32_t w0 = pair_code_fast(p0.x(), sc) | (pair_code_fast(p0.y(), sc) << 8) |
+                                    (pair_code_fast(p1.x(), sc) << 16) | (pair_code_fast(p1.y(), sc) << 24);
+                const uint32_t w1 = pair_code_fast(p2.x(), sc) | (pair_code_fast(p2.y(), sc) << 8) |
+                                    (pair_code_fast(p3.x(), sc) << 16) | (pair_code_fast(p3.y(), sc) << 24);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wd[8 * wi + j] = static_cast<int8_t>((w0 >> (8 * j)) & 0xFF);
+                    wd[8 * wi + 4 + j] = static_cast<int8_t>((w1 >> (8 * j)) & 0xFF);
+                }
+            }
+            jm::joint_matrix_mad(sg, c_tile, a, b[0], c_tile);
+        };
+        run_tile(c[0], pk0, sc0);
+        run_tile(c[1], pk1, sc1);
+    }
+}
+
 template <int VAR = 0, int Split = 8, typename EmitFn>
 inline void dpas_gemv_stream(sycl::nd_item<1>& it, const int8_t* xq, const Stream& st, GPtrU16 tab,
                              sycl::multi_ptr<int32_t, sycl::access::address_space::local_space,
                                              sycl::access::decorated::no> partials,
                              int64_t R, EmitFn&& emit) {
+    (void)tab;
     auto sg = it.get_sub_group();
     const int tid = it.get_local_id(0);
     const int split = tid >> 3;
@@ -486,6 +574,14 @@ inline void dpas_gemv_stream(sycl::nd_item<1>& it, const int8_t* xq, const Strea
     const int8_t* wq = wm.q;
     const fp8* ws = wm.s;
     const bool tiled = st.tiled;
+
+    auto cb_pair = lptr(reinterpret_cast<const sycl::float2*>(partials.get()));
+    if constexpr (VAR != 1) {
+        auto dst = lptr(reinterpret_cast<sycl::float2*>(partials.get()));
+        for (int i = tid; i < 256; i += Split * 8)
+            dst[i] = sycl::float2(wm.cb[i & 15], wm.cb[i >> 4]);
+        sycl::group_barrier(it.get_group());
+    }
 
     jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> a;
     jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 8, jm::layout::ext_intel_packed> b[2];
@@ -539,34 +635,9 @@ inline void dpas_gemv_stream(sycl::nd_item<1>& it, const int8_t* xq, const Strea
             next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
         }
         jm::joint_matrix_load(sg, a, gptr(xq + k), K);
-        uint32_t d[2][8];
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-            const auto& pk = hh == 0 ? pk0 : pk1;
-            const uint16_t sc16 = hh == 0 ? sc0 : sc1;
-            const uint32_t ba = (uint32_t(sc16) & 0xFFu) << 8;
-            const uint32_t bb = uint32_t(sc16) & 0xFF00u;
-            if constexpr (VAR == 1) {
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) { d[hh][2 * wi] = pk[wi] ^ ba; d[hh][2 * wi + 1] = pk[wi] ^ bb; }
-            } else {
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    const uint32_t word = pk[wi], base = wi < 2 ? ba : bb;
-                    d[hh][2 * wi] = uint32_t(tab[base | (word & 0xFFu)]) | (uint32_t(tab[base | ((word >> 8) & 0xFFu)]) << 16);
-                    d[hh][2 * wi + 1] = uint32_t(tab[base | ((word >> 16) & 0xFFu)]) | (uint32_t(tab[base | (word >> 24)]) << 16);
-                }
-            }
-        }
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-            auto wd = sycl::ext::oneapi::detail::get_wi_data(sg, b[hh]);
-#pragma unroll
-            for (int i = 0; i < 32; ++i)
-                wd[i] = static_cast<int8_t>((d[hh][i >> 2] >> (8 * (i & 3))) & 0xFF);
-            jm::joint_matrix_mad(sg, c[hh], a, b[hh], c[hh]);
-        }
+        dpas_decode_and_mad<VAR>(sg, a, b, c, pk0, sc0, pk1, sc1, cb_pair);
     }
+    if constexpr (VAR != 1) sycl::group_barrier(it.get_group());
     jm::joint_matrix_store(sg, c[0], partials + (split * 2 + 0) * 64, 8, jm::layout::row_major);
     jm::joint_matrix_store(sg, c[1], partials + (split * 2 + 1) * 64, 8, jm::layout::row_major);
     sycl::group_barrier(it.get_group());
@@ -590,6 +661,7 @@ inline void dpas_gemv_pair(sycl::nd_item<1>& it, const int8_t* xq, const W4& G, 
                            sycl::multi_ptr<int32_t, sycl::access::address_space::local_space,
                                            sycl::access::decorated::no> partials,
                            int64_t R, EmitFn&& emit) {
+    (void)tab;
     auto sg = it.get_sub_group();
     const int tid = it.get_local_id(0);
     const int split = tid >> 3;
@@ -599,6 +671,14 @@ inline void dpas_gemv_pair(sycl::nd_item<1>& it, const int8_t* xq, const W4& G, 
     const int64_t t16 = col >> 4, c16 = col & 15;
     const int K = int(G.k);
     const int gpr = K >> 4;
+
+    auto cb_pair = lptr(reinterpret_cast<const sycl::float2*>(partials.get()));
+    if constexpr (VAR != 1) {
+        auto dst = lptr(reinterpret_cast<sycl::float2*>(partials.get()));
+        for (int i = tid; i < 256; i += 64)
+            dst[i] = sycl::float2(G.cb[i & 15], G.cb[i >> 4]);
+        sycl::group_barrier(it.get_group());
+    }
 
     jm::joint_matrix<sycl::sub_group, int8_t, jm::use::a, 8, 32, jm::layout::row_major> a;
     jm::joint_matrix<sycl::sub_group, int8_t, jm::use::b, 32, 8, jm::layout::ext_intel_packed> b[2];
@@ -648,34 +728,9 @@ inline void dpas_gemv_pair(sycl::nd_item<1>& it, const int8_t* xq, const W4& G, 
             next_sc[1] = *reinterpret_cast<const uint16_t*>(s1);
         }
         jm::joint_matrix_load(sg, a, gptr(xq + k), K);
-        uint32_t d[2][8];
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-            const auto& pk = hh == 0 ? pk0 : pk1;
-            const uint16_t sc16 = hh == 0 ? sc0 : sc1;
-            const uint32_t ba = (uint32_t(sc16) & 0xFFu) << 8;
-            const uint32_t bb = uint32_t(sc16) & 0xFF00u;
-            if constexpr (VAR == 1) {
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) { d[hh][2 * wi] = pk[wi] ^ ba; d[hh][2 * wi + 1] = pk[wi] ^ bb; }
-            } else {
-#pragma unroll
-                for (int wi = 0; wi < 4; ++wi) {
-                    const uint32_t word = pk[wi], base = wi < 2 ? ba : bb;
-                    d[hh][2 * wi] = uint32_t(tab[base | (word & 0xFFu)]) | (uint32_t(tab[base | ((word >> 8) & 0xFFu)]) << 16);
-                    d[hh][2 * wi + 1] = uint32_t(tab[base | ((word >> 16) & 0xFFu)]) | (uint32_t(tab[base | (word >> 24)]) << 16);
-                }
-            }
-        }
-#pragma unroll
-        for (int hh = 0; hh < 2; ++hh) {
-            auto wd = sycl::ext::oneapi::detail::get_wi_data(sg, b[hh]);
-#pragma unroll
-            for (int i = 0; i < 32; ++i)
-                wd[i] = static_cast<int8_t>((d[hh][i >> 2] >> (8 * (i & 3))) & 0xFF);
-            jm::joint_matrix_mad(sg, c[hh], a, b[hh], c[hh]);
-        }
+        dpas_decode_and_mad<VAR>(sg, a, b, c, pk0, sc0, pk1, sc1, cb_pair);
     }
+    if constexpr (VAR != 1) sycl::group_barrier(it.get_group());
     jm::joint_matrix_store(sg, c[0], partials + (split * 2 + 0) * 64, 8, jm::layout::row_major);
     jm::joint_matrix_store(sg, c[1], partials + (split * 2 + 1) * 64, 8, jm::layout::row_major);
     sycl::group_barrier(it.get_group());
