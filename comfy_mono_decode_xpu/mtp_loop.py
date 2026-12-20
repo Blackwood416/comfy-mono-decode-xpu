@@ -47,14 +47,14 @@ def in_device_loop():
     return getattr(_tls, "device_loop", False)
 
 
-# Upstream code the device loop reimplements (ComfyUI 0.45-0.48.0): _generate_mtp, the KV classes whose host
+# Upstream code the device loop reimplements (ComfyUI 0.45-0.49.0): _generate_mtp, the KV classes whose host
 # state it keeps on the device, the verify tree and MTP_MODES. Different source (another ComfyUI
 # version, or another node's wrapper of _generate_mtp) runs upstream's loop.
 _UPSTREAM = "c980db6478a362ec"
 _UPSTREAM_COMPAT = frozenset({
     _UPSTREAM,             # ComfyUI v0.45.0 - v0.46.x
     "ff0eb1cc7f4ed453",    # ComfyUI v0.47.0 (+report_generated_tokens(ids) only)
-    "d00e502c6432b586",    # ComfyUI v0.48.0 (+model_state/KVCacheModel; device loop runs for fresh ephemeral generates)
+    "d00e502c6432b586",    # ComfyUI v0.48.0 - v0.49.0 (+model_state/KVCacheModel; device loop runs for fresh ephemeral generates)
 })
 
 
