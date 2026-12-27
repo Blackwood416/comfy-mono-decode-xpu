@@ -47,7 +47,7 @@ def in_device_loop():
     return getattr(_tls, "device_loop", False)
 
 
-# Upstream code the device loop reimplements (ComfyUI 0.45-0.49.0): _generate_mtp, the KV classes whose host
+# Upstream code the device loop reimplements (ComfyUI 0.45-0.50.0): _generate_mtp, the KV classes whose host
 # state it keeps on the device, the verify tree and MTP_MODES. Different source (another ComfyUI
 # version, or another node's wrapper of _generate_mtp) runs upstream's loop.
 _UPSTREAM = "c980db6478a362ec"
@@ -55,6 +55,7 @@ _UPSTREAM_COMPAT = frozenset({
     _UPSTREAM,             # ComfyUI v0.45.0 - v0.46.x
     "ff0eb1cc7f4ed453",    # ComfyUI v0.47.0 (+report_generated_tokens(ids) only)
     "d00e502c6432b586",    # ComfyUI v0.48.0 - v0.49.0 (+model_state/KVCacheModel; device loop runs for fresh ephemeral generates)
+    "4158d70fda373746",    # ComfyUI v0.50.0 (SPEC_ROWS=slot_max=16, VerifyTree moved to llama.py, DFlash/tokenizer refactor)
 })
 
 
@@ -85,11 +86,13 @@ def _fallback(why):
 
 
 def _tree_tensors(tree, device):
-    """children [8][8] (-1 padded) and the ctl program tail (parent[8], prog[8]) of a VerifyTree."""
-    from comfy.text_encoders.llama import SPEC_ROWS
-    children = [[-1] * SPEC_ROWS for _ in range(SPEC_ROWS)]
-    for r, cs in enumerate(tree.children[:SPEC_ROWS]):
-        for j, c in enumerate(cs[:SPEC_ROWS]):
+    """children [8][8] (-1 padded) and the ctl program tail (parent[bslot], prog[bslot]) of a VerifyTree."""
+    # csrc/mtp_loop.sycl mtp_accept expects fixed SLOTS=8 (children [8][8] = 64 ints), while
+    # ComfyUI v0.50.0+ sets llama.SPEC_ROWS = comfy_kitchen.gated_delta_slot_max (16).
+    slots = 8
+    children = [[-1] * slots for _ in range(slots)]
+    for r, cs in enumerate(tree.children[:slots]):
+        for j, c in enumerate(cs[:slots]):
             children[r][j] = c
     ch = torch.tensor(children, dtype=torch.int32).reshape(-1)
     ctl = tree.ctl.to(torch.int32).reshape(-1)

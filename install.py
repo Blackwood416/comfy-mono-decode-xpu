@@ -25,7 +25,11 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 SO = os.path.join(HERE, "comfy_mono_decode_xpu", "_C" + (sysconfig.get_config_var("EXT_SUFFIX") or (".pyd" if sys.platform == "win32" else ".so")))
 PREBUILT_REPO = os.environ.get("MONO_DECODE_XPU_PREBUILT_REPO", "Blackwood416/comfy-mono-decode-xpu")
-PREBUILT_TAG = os.environ.get("MONO_DECODE_XPU_PREBUILT_TAG", "v0.1.0+torch215.dg2.6")
+PREBUILT_TAGS = {
+    "2.15": "v0.1.0+torch215.dg2.6",
+    "2.16": "v0.1.0+torch216.dg2",
+}
+PREBUILT_TAG = os.environ.get("MONO_DECODE_XPU_PREBUILT_TAG", PREBUILT_TAGS["2.16"])
 
 
 def log(msg):
@@ -76,12 +80,15 @@ def _try_download_prebuilt(torch_mod, target):
         log(f"no prebuilt binary for Python {sys.version_info.major}.{sys.version_info.minor} ({ext_suffix}); trying source build.")
         return False
     torch_ver = str(getattr(torch_mod, "__version__", ""))
-    if not torch_ver.startswith("2.15."):
-        log(f"no prebuilt binary for torch {torch_ver} (prebuilt targets 2.15+xpu); trying source build.")
+    torch_minor = ".".join(torch_ver.split("+", 1)[0].split(".")[:2])
+    prebuilt_tag = os.environ.get("MONO_DECODE_XPU_PREBUILT_TAG") or PREBUILT_TAGS.get(torch_minor)
+    if not prebuilt_tag:
+        supported = ", ".join(sorted(PREBUILT_TAGS))
+        log(f"no prebuilt binary for torch {torch_ver} (prebuilt targets: {supported}); trying source build.")
         return False
 
     asset_name = f"_C{ext_suffix}"
-    base_url = f"https://github.com/{PREBUILT_REPO}/releases/download/{PREBUILT_TAG}"
+    base_url = f"https://github.com/{PREBUILT_REPO}/releases/download/{prebuilt_tag}"
     asset_url = f"{base_url}/{asset_name}"
     sums_url = f"{base_url}/SHA256SUMS.txt"
     tmp_path = SO + ".tmp"
